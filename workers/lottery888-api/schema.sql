@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   username TEXT NOT NULL UNIQUE,
   username_lower TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('OWNER', 'PLAYER')),
+  nickname TEXT,
+  role TEXT NOT NULL CHECK(role IN ('OWNER', 'MASTER_1', 'MASTER_2', 'PLAYER')),
   password_hash TEXT NOT NULL,
   balance INTEGER NOT NULL DEFAULT 0 CHECK(balance >= 0),
   credit_limit INTEGER NOT NULL DEFAULT 2000000,
@@ -12,6 +13,10 @@ CREATE TABLE IF NOT EXISTS accounts (
   status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'SUSPENDED')),
   commission_rate REAL NOT NULL DEFAULT 0,
   notes TEXT,
+  parent_id TEXT,
+  created_by TEXT,
+  can_create_sub_masters INTEGER NOT NULL DEFAULT 1,
+  username_prefix TEXT,
   created_at TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -19,7 +24,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('OWNER', 'PLAYER')),
+  role TEXT NOT NULL CHECK(role IN ('OWNER', 'MASTER_1', 'MASTER_2', 'PLAYER')),
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   revoked INTEGER NOT NULL DEFAULT 0,
@@ -70,6 +75,9 @@ CREATE TABLE IF NOT EXISTS transactions (
   payment_method TEXT NOT NULL,
   note TEXT,
   admin_id TEXT NOT NULL,
+  related_user_id TEXT,
+  related_username TEXT,
+  client_request_id TEXT,
   timestamp INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -101,6 +109,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_accounts_role ON accounts(role);
+CREATE INDEX IF NOT EXISTS idx_accounts_parent_id ON accounts(parent_id);
+CREATE INDEX IF NOT EXISTS idx_accounts_created_by ON accounts(created_by);
 CREATE INDEX IF NOT EXISTS idx_tickets_user_id ON bet_tickets(user_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_user_timestamp ON bet_tickets(user_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_tickets_timestamp ON bet_tickets(timestamp DESC);
@@ -108,6 +119,8 @@ CREATE INDEX IF NOT EXISTS idx_tickets_round_status ON bet_tickets(round_id, sta
 CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions(user_id);
 CREATE INDEX IF NOT EXISTS idx_transactions_user_timestamp ON transactions(user_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_timestamp ON transactions(timestamp DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_client_request_id ON transactions(client_request_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_related_user_id ON transactions(related_user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_account_id ON sessions(account_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_token_active ON sessions(token, revoked, expires_at);
 CREATE INDEX IF NOT EXISTS idx_rounds_timestamp ON rounds(timestamp DESC);

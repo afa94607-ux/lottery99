@@ -70,6 +70,8 @@ function invalidatePublicCache() {
   publicCache = null;
 }
 
+const BETTING_LOCK_SECONDS = 10;
+
 async function buildSharedRoundSnapshot(
   db: LotteryD1Database,
   meta: PersistedRoundMeta,
@@ -82,7 +84,10 @@ async function buildSharedRoundSnapshot(
     ? 0
     : Math.min(maxDuration, Math.max(0, Math.ceil((meta.roundEndTime - now) / 1000)));
   const bettingClosed =
-    meta.isDrawing || !meta.systemConfig.isSystemOpen || now >= meta.roundEndTime || remaining <= 0;
+    meta.isDrawing ||
+    !meta.systemConfig.isSystemOpen ||
+    now >= meta.roundEndTime ||
+    remaining <= BETTING_LOCK_SECONDS;
 
   return {
     serverTimestamp: now,
@@ -104,7 +109,7 @@ async function buildSharedRoundSnapshot(
 async function requireRole(
   request: Request,
   db: LotteryD1Database,
-  role: 'OWNER' | 'PLAYER'
+  role: AppUser['role'] | AppUser['role'][]
 ): Promise<{ account: AppUser; token: string } | Response> {
   const token = extractBearerToken(request);
   if (!token) {
@@ -114,7 +119,8 @@ async function requireRole(
   if (!account) {
     return jsonResponse({ error: 'Invalid, expired, or disabled session.' }, 401);
   }
-  if (account.role !== role) {
+  const allowed = Array.isArray(role) ? role : [role];
+  if (!allowed.includes(account.role)) {
     return jsonResponse({ error: 'Forbidden: insufficient permissions.' }, 403);
   }
   return { account, token };
@@ -177,6 +183,24 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
         return jsonResponse({ success: true, token: result.token, account: result.account });
       }
 
+      if (method === 'POST' && pathname === '/api/auth/master/login') {
+        const body = await readJsonBody(request);
+        if (typeof body.username !== 'string' || typeof body.password !== 'string') {
+          return jsonResponse({ error: 'Username and password are required.' }, 400);
+        }
+        const result = await db.authenticateMaster(body.username, body.password);
+        if (!result.ok) {
+          if (result.code === 'SUSPENDED') {
+            return jsonResponse(
+              { code: 'SUSPENDED', error: 'Master account is disabled.' },
+              403
+            );
+          }
+          return jsonResponse({ code: 'INVALID', error: 'Invalid Master username or password.' }, 401);
+        }
+        return jsonResponse({ success: true, token: result.token, account: result.account });
+      }
+
       if (method === 'POST' && pathname === '/api/auth/player/login') {
         const body = await readJsonBody(request);
         if (typeof body.username !== 'string' || typeof body.password !== 'string') {
@@ -191,6 +215,24 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
             );
           }
           return jsonResponse({ code: 'INVALID', error: 'Invalid username or password.' }, 401);
+        }
+        return jsonResponse({ success: true, token: result.token, account: result.account });
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/master/login') {
+        const body = await readJsonBody(request);
+        if (typeof body.username !== 'string' || typeof body.password !== 'string') {
+          return jsonResponse({ error: 'Username and password are required.' }, 400);
+        }
+        const result = await db.authenticateMaster(body.username, body.password);
+        if (!result.ok) {
+          if (result.code === 'SUSPENDED') {
+            return jsonResponse(
+              { code: 'SUSPENDED', error: 'Master account is disabled.' },
+              403
+            );
+          }
+          return jsonResponse({ code: 'INVALID', error: 'Invalid Master username or password.' }, 401);
         }
         return jsonResponse({ success: true, token: result.token, account: result.account });
       }
@@ -232,7 +274,8 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
             ...publicCache.payload,
             serverTimestamp: now,
             countdownSeconds: remaining,
-            bettingClosed: !publicCache.payload.systemConfig.isSystemOpen || remaining <= 0,
+            bettingClosed:
+              !publicCache.payload.systemConfig.isSystemOpen || remaining <= BETTING_LOCK_SECONDS,
           });
         }
         const meta = await db.tickAuthoritativeRound(drawDurationMs);
@@ -295,7 +338,172 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Bet rejected.';
+          if (msg.startsWith('BETTING_CLOSED')) {
+            return jsonResponse(
+              { error: 'Betting Closed — Wait for Next Round.', code: 'BETTING_CLOSED' },
+              400
+            );
+          }
           return jsonResponse({ error: msg }, 400);
+        }
+      }
+
+      // =====================================================================
+      // MASTER 1 / MASTER 2 PROTECTED ENDPOINTS
+      // =====================================================================
+      if (method === 'GET' && pathname === '/api/master/state') {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+
+        const meta = await db.tickAuthoritativeRound(drawDurationMs);
+        const scopeParam = url.searchParams.get('scope');
+        const scope =
+          scopeParam === 'DIRECT' || scopeParam === 'SUB_MASTER' || scopeParam === 'ALL'
+            ? scopeParam
+            : 'ALL';
+        const dateFrom = url.searchParams.get('dateFrom') || undefined;
+        const dateTo = url.searchParams.get('dateTo') || undefined;
+
+        const [snapshot, masterData] = await Promise.all([
+          buildSharedRoundSnapshot(db, meta, 50),
+          db.getMasterStateData(auth.account, { scope, dateFrom, dateTo }),
+        ]);
+
+        return jsonResponse({
+          ...snapshot,
+          ...masterData,
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/master/results') {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+
+        const data = await db.getOfficialResultsFiltered({
+          dateFrom: url.searchParams.get('dateFrom') || undefined,
+          dateTo: url.searchParams.get('dateTo') || undefined,
+          roundQuery: url.searchParams.get('q') || undefined,
+          page: Number(url.searchParams.get('page')) || 1,
+          pageSize: Number(url.searchParams.get('pageSize')) || 20,
+        });
+        return jsonResponse(data);
+      }
+
+      if (method === 'POST' && pathname === '/api/master/subordinates') {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const role = body.role === 'MASTER_2' ? 'MASTER_2' : body.role === 'PLAYER' ? 'PLAYER' : null;
+          if (!role) {
+            return jsonResponse({ error: 'Role must be MASTER_2 or PLAYER.' }, 400);
+          }
+          const created = await db.createHierarchicalAccount(auth.account, {
+            role,
+            usernameSuffix: String(body.usernameSuffix || ''),
+            nickname: body.nickname ? String(body.nickname) : undefined,
+            password: String(body.password || ''),
+            status: body.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+            phone: body.phone ? String(body.phone) : undefined,
+            notes: body.notes ? String(body.notes) : undefined,
+          });
+          return jsonResponse({ success: true, account: created }, 201);
+        } catch (err) {
+          return jsonResponse(
+            { error: err instanceof Error ? err.message : 'Failed to create subordinate account.' },
+            400
+          );
+        }
+      }
+
+      const masterNickMatch = pathname.match(/^\/api\/master\/subordinates\/([^/]+)\/nickname$/);
+      if (method === 'POST' && masterNickMatch) {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const account = await db.updateAccountNickname(
+            auth.account,
+            decodeURIComponent(masterNickMatch[1]),
+            String(body.nickname || '')
+          );
+          return jsonResponse({ success: true, account });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to update nickname.' }, 400);
+        }
+      }
+
+      const masterStatusMatch = pathname.match(/^\/api\/master\/subordinates\/([^/]+)\/status$/);
+      if (method === 'POST' && masterStatusMatch) {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const explicit =
+            body.status === 'ACTIVE' || body.status === 'SUSPENDED' ? body.status : undefined;
+          const account = await db.toggleManagedStatus(
+            auth.account,
+            decodeURIComponent(masterStatusMatch[1]),
+            explicit
+          );
+          return jsonResponse({ success: true, account });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to update status.' }, 400);
+        }
+      }
+
+      const masterPwMatch = pathname.match(/^\/api\/master\/subordinates\/([^/]+)\/password$/);
+      if (method === 'POST' && masterPwMatch) {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          await db.resetManagedPassword(
+            auth.account,
+            decodeURIComponent(masterPwMatch[1]),
+            String(body.newPassword || '')
+          );
+          return jsonResponse({ success: true });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to reset password.' }, 400);
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/master/transfers') {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const type = String(body.type || '');
+          if (!body.targetId || !['DEPOSIT', 'WITHDRAWAL'].includes(type)) {
+            return jsonResponse({ error: 'Invalid transfer payload.' }, 400);
+          }
+          const result = await db.processMasterTransfer(auth.account, {
+            targetId: String(body.targetId),
+            type: type as 'DEPOSIT' | 'WITHDRAWAL',
+            amount: Number(body.amount),
+            note: body.note ? String(body.note) : undefined,
+            clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
+          });
+          return jsonResponse({ success: true, ...result });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Transfer failed.' }, 400);
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/master/change-password') {
+        const auth = await requireRole(request, db, ['MASTER_1', 'MASTER_2']);
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          await db.changeOwnMasterPassword(
+            auth.account,
+            String(body.currentPassword || ''),
+            String(body.newPassword || '')
+          );
+          return jsonResponse({ success: true });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to change password.' }, 400);
         }
       }
 
@@ -326,9 +534,10 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
           });
         }
 
-        const [snapshot, players, tickets, transactions, reports, auditLogs] = await Promise.all([
+        const [snapshot, players, masters, tickets, transactions, reports, auditLogs] = await Promise.all([
           buildSharedRoundSnapshot(db, meta, 50),
           db.listPlayers(),
+          db.listMasters(),
           db.getAllTickets(),
           db.getAllTransactions(),
           db.computeFinancialReports(),
@@ -340,6 +549,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
           owner: auth.account,
           forcedNextNumbers: meta.forcedNextNumbers,
           players,
+          masters,
           tickets,
           transactions,
           reports,
@@ -372,6 +582,65 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
           return jsonResponse({ success: true, player }, 201);
         } catch (err) {
           return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to create player.' }, 400);
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/masters') {
+        const auth = await requireRole(request, db, 'OWNER');
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const role = body.role === 'MASTER_2' ? 'MASTER_2' : 'MASTER_1';
+          const master = await db.createHierarchicalAccount(auth.account, {
+            role,
+            username: body.username ? String(body.username) : undefined,
+            usernameSuffix: body.usernameSuffix ? String(body.usernameSuffix) : undefined,
+            nickname: body.nickname ? String(body.nickname) : undefined,
+            password: String(body.password || ''),
+            status: body.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+            parentId: body.parentId ? String(body.parentId) : undefined,
+            canCreateSubMasters: body.canCreateSubMasters !== false,
+            initialBalance: Number(body.initialBalance) || 0,
+            phone: body.phone ? String(body.phone) : undefined,
+            notes: body.notes ? String(body.notes) : undefined,
+          });
+          return jsonResponse({ success: true, master }, 201);
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to create master.' }, 400);
+        }
+      }
+
+      const adminNickMatch = pathname.match(/^\/api\/admin\/accounts\/([^/]+)\/nickname$/);
+      if (method === 'POST' && adminNickMatch) {
+        const auth = await requireRole(request, db, 'OWNER');
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const account = await db.updateAccountNickname(
+            auth.account,
+            decodeURIComponent(adminNickMatch[1]),
+            String(body.nickname || '')
+          );
+          return jsonResponse({ success: true, account });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to update nickname.' }, 400);
+        }
+      }
+
+      const adminPermMatch = pathname.match(/^\/api\/admin\/accounts\/([^/]+)\/permissions$/);
+      if (method === 'POST' && adminPermMatch) {
+        const auth = await requireRole(request, db, 'OWNER');
+        if (auth instanceof Response) return auth;
+        try {
+          const body = await readJsonBody(request);
+          const account = await db.updateMasterPermissions(
+            auth.account,
+            decodeURIComponent(adminPermMatch[1]),
+            Boolean(body.canCreateSubMasters)
+          );
+          return jsonResponse({ success: true, account });
+        } catch (err) {
+          return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to update permissions.' }, 400);
         }
       }
 

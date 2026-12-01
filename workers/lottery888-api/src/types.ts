@@ -27,18 +27,25 @@ export interface BetTicket {
   winningHits: Array<{ channel: ChannelLetter; number: string; winAmount: number }>;
 }
 
-export type UserRole = 'OWNER' | 'PLAYER';
+export type UserRole = 'OWNER' | 'MASTER_1' | 'MASTER_2' | 'PLAYER';
 
 export interface AppUser {
   id: string;
   username: string;
   name: string;
+  nickname?: string;
   role: UserRole;
   balance: number;
   creditLimit: number;
   phone?: string;
   status: 'ACTIVE' | 'SUSPENDED';
   commissionRate: number;
+  parentId?: string | null;
+  parentUsername?: string | null;
+  createdBy?: string | null;
+  createdByUsername?: string | null;
+  canCreateSubMasters?: boolean;
+  usernamePrefix?: string | null;
   createdAt: string;
   notes?: string;
 }
@@ -59,7 +66,11 @@ export type TransactionType =
   | 'SET'
   | 'BET'
   | 'PAYOUT'
-  | 'REFUND';
+  | 'REFUND'
+  | 'TRANSFER_OUT'
+  | 'TRANSFER_IN'
+  | 'RECOVER_IN'
+  | 'RECOVER_OUT';
 
 export interface BalanceTransaction {
   transactionId: string;
@@ -73,8 +84,20 @@ export interface BalanceTransaction {
   paymentMethod: string;
   note?: string;
   adminId: string;
+  relatedUserId?: string;
+  relatedUsername?: string;
+  clientRequestId?: string;
   timestamp: number;
   createdAt: string;
+}
+
+export interface MasterWalletSummary {
+  availableFunds: number;
+  fundsReceived: number;
+  fundsTransferredOut: number;
+  fundsRecovered: number;
+  authorizedDeposits: number;
+  authorizedWithdrawals: number;
 }
 
 export interface AuditLogEntry {

@@ -95,17 +95,30 @@ type DbRow = Record<string, unknown>;
 export class LotteryD1Database {
   constructor(private readonly db: D1Database) {}
 
+  private parseRole(raw: unknown): AppUser['role'] {
+    const val = String(raw || 'PLAYER');
+    if (val === 'OWNER' || val === 'MASTER_1' || val === 'MASTER_2') return val;
+    return 'PLAYER';
+  }
+
   private mapAccountRow(row: DbRow): AppUser {
     return {
       id: String(row.id),
       username: String(row.username),
       name: String(row.name),
-      role: String(row.role) === 'OWNER' ? 'OWNER' : 'PLAYER',
+      nickname: row.nickname ? String(row.nickname) : undefined,
+      role: this.parseRole(row.role),
       balance: Number(row.balance) || 0,
       creditLimit: Number(row.credit_limit) || 0,
       phone: row.phone ? String(row.phone) : undefined,
       status: String(row.status) === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
       commissionRate: Number(row.commission_rate) || 0,
+      parentId: row.parent_id ? String(row.parent_id) : null,
+      parentUsername: row.parent_username ? String(row.parent_username) : null,
+      createdBy: row.created_by ? String(row.created_by) : null,
+      createdByUsername: row.created_by_username ? String(row.created_by_username) : null,
+      canCreateSubMasters: row.can_create_sub_masters === undefined ? true : Number(row.can_create_sub_masters) !== 0,
+      usernamePrefix: row.username_prefix ? String(row.username_prefix) : null,
       createdAt: String(row.created_at),
       notes: row.notes ? String(row.notes) : undefined,
     };
@@ -142,7 +155,7 @@ export class LotteryD1Database {
       transactionId: String(row.transaction_id),
       userId: String(row.user_id),
       userName: String(row.user_name),
-      userRole: String(row.user_role) === 'OWNER' ? 'OWNER' : 'PLAYER',
+      userRole: this.parseRole(row.user_role),
       type: String(row.type) as TransactionType,
       amount: Number(row.amount) || 0,
       previousBalance: Number(row.previous_balance) || 0,
@@ -150,6 +163,9 @@ export class LotteryD1Database {
       paymentMethod: String(row.payment_method),
       note: row.note ? String(row.note) : undefined,
       adminId: String(row.admin_id),
+      relatedUserId: row.related_user_id ? String(row.related_user_id) : undefined,
+      relatedUsername: row.related_username ? String(row.related_username) : undefined,
+      clientRequestId: row.client_request_id ? String(row.client_request_id) : undefined,
       timestamp: Number(row.timestamp) || 0,
       createdAt: String(row.created_at),
     };
@@ -298,14 +314,73 @@ export class LotteryD1Database {
     return { ok: true, token, account };
   }
 
-  async verifySession(token: string, requiredRole?: 'OWNER' | 'PLAYER'): Promise<AppUser | null> {
+  async authenticateMaster(
+    identifier: string,
+    password: string
+  ): Promise<
+    { ok: true; token: string; account: AppUser } | { ok: false; code: 'INVALID' | 'SUSPENDED' }
+  > {
+    const clean = identifier.trim().toLowerCase();
+    if (!clean || !password) return { ok: false, code: 'INVALID' };
+
+    const row = await this.db
+      .prepare(
+        `SELECT a.*, p.username AS parent_username, c.username AS created_by_username
+         FROM accounts a
+         LEFT JOIN accounts p ON p.id = a.parent_id
+         LEFT JOIN accounts c ON c.id = a.created_by
+         WHERE a.role IN ('MASTER_1', 'MASTER_2')
+           AND (a.username_lower = ? OR LOWER(a.id) = ?)
+         LIMIT 1`
+      )
+      .bind(clean, clean)
+      .first<DbRow>();
+
+    if (!row) return { ok: false, code: 'INVALID' };
+    if (!verifyPassword(password, String(row.password_hash))) {
+      return { ok: false, code: 'INVALID' };
+    }
+    if (String(row.status) !== 'ACTIVE') {
+      return { ok: false, code: 'SUSPENDED' };
+    }
+
+    const account = this.mapAccountRow(row);
+    const token = generateSessionToken();
+    const now = Date.now();
+
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO sessions (token, account_id, role, created_at, expires_at, revoked)
+           VALUES (?, ?, ?, ?, ?, 0)`
+        )
+        .bind(token, account.id, account.role, now, now + SESSION_TTL_MS),
+      this.auditLogStmt(
+        account.id,
+        account.username,
+        'MASTER_LOGIN',
+        account.id,
+        `${account.role} (${account.username}) signed in to Master Portal.`,
+        now
+      ),
+    ]);
+
+    return { ok: true, token, account };
+  }
+
+  async verifySession(
+    token: string,
+    requiredRole?: AppUser['role'] | AppUser['role'][]
+  ): Promise<AppUser | null> {
     if (!token) return null;
     const now = Date.now();
     const row = await this.db
       .prepare(
-        `SELECT a.*
+        `SELECT a.*, p.username AS parent_username, c.username AS created_by_username
          FROM sessions s
          JOIN accounts a ON a.id = s.account_id
+         LEFT JOIN accounts p ON p.id = a.parent_id
+         LEFT JOIN accounts c ON c.id = a.created_by
          WHERE s.token = ? AND s.revoked = 0 AND s.expires_at > ?
          LIMIT 1`
       )
@@ -315,7 +390,10 @@ export class LotteryD1Database {
     if (!row) return null;
     const account = this.mapAccountRow(row);
     if (account.status !== 'ACTIVE') return null;
-    if (requiredRole && account.role !== requiredRole) return null;
+    if (requiredRole) {
+      const allowed = Array.isArray(requiredRole) ? requiredRole : [requiredRole];
+      if (!allowed.includes(account.role)) return null;
+    }
     return account;
   }
 
@@ -367,14 +445,41 @@ export class LotteryD1Database {
 
   async listPlayers(): Promise<AppUser[]> {
     const res = await this.db
-      .prepare(`SELECT * FROM accounts WHERE role = 'PLAYER' ORDER BY updated_at DESC, created_at DESC`)
+      .prepare(
+        `SELECT a.*, p.username AS parent_username, c.username AS created_by_username
+         FROM accounts a
+         LEFT JOIN accounts p ON p.id = a.parent_id
+         LEFT JOIN accounts c ON c.id = a.created_by
+         WHERE a.role = 'PLAYER'
+         ORDER BY a.updated_at DESC, a.created_at DESC`
+      )
+      .all<DbRow>();
+    return (res.results || []).map((r) => this.mapAccountRow(r));
+  }
+
+  async listMasters(): Promise<AppUser[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT a.*, p.username AS parent_username, c.username AS created_by_username
+         FROM accounts a
+         LEFT JOIN accounts p ON p.id = a.parent_id
+         LEFT JOIN accounts c ON c.id = a.created_by
+         WHERE a.role IN ('MASTER_1', 'MASTER_2')
+         ORDER BY a.role ASC, a.updated_at DESC, a.created_at DESC`
+      )
       .all<DbRow>();
     return (res.results || []).map((r) => this.mapAccountRow(r));
   }
 
   async getAccountById(id: string): Promise<AppUser | null> {
     const row = await this.db
-      .prepare(`SELECT * FROM accounts WHERE id = ? LIMIT 1`)
+      .prepare(
+        `SELECT a.*, p.username AS parent_username, c.username AS created_by_username
+         FROM accounts a
+         LEFT JOIN accounts p ON p.id = a.parent_id
+         LEFT JOIN accounts c ON c.id = a.created_by
+         WHERE a.id = ? LIMIT 1`
+      )
       .bind(id)
       .first<DbRow>();
     return row ? this.mapAccountRow(row) : null;
@@ -488,11 +593,11 @@ export class LotteryD1Database {
     }
 
     const target = await this.db
-      .prepare(`SELECT id, username FROM accounts WHERE id = ? AND role = 'PLAYER'`)
+      .prepare(`SELECT id, username, role FROM accounts WHERE id = ? AND role IN ('PLAYER', 'MASTER_1', 'MASTER_2')`)
       .bind(playerId)
       .first<DbRow>();
     if (!target) {
-      throw new Error('Player account not found.');
+      throw new Error('Account not found.');
     }
 
     const now = Date.now();
@@ -518,11 +623,11 @@ export class LotteryD1Database {
     explicitStatus?: 'ACTIVE' | 'SUSPENDED'
   ): Promise<AppUser> {
     const target = await this.db
-      .prepare(`SELECT * FROM accounts WHERE id = ? AND role = 'PLAYER'`)
+      .prepare(`SELECT * FROM accounts WHERE id = ? AND role IN ('PLAYER', 'MASTER_1', 'MASTER_2')`)
       .bind(playerId)
       .first<DbRow>();
     if (!target) {
-      throw new Error('Player account not found.');
+      throw new Error('Account not found.');
     }
 
     const nextStatus: 'ACTIVE' | 'SUSPENDED' =
@@ -606,11 +711,11 @@ export class LotteryD1Database {
     }
 
     const targetRow = await this.db
-      .prepare(`SELECT * FROM accounts WHERE id = ? AND role = 'PLAYER'`)
+      .prepare(`SELECT * FROM accounts WHERE id = ? AND role IN ('PLAYER', 'MASTER_1', 'MASTER_2')`)
       .bind(input.userId)
       .first<DbRow>();
     if (!targetRow) {
-      throw new Error('Selected player account not found.');
+      throw new Error('Selected account not found.');
     }
 
     const previousBalance = Number(targetRow.balance) || 0;
@@ -655,12 +760,13 @@ export class LotteryD1Database {
           `INSERT INTO transactions (
             transaction_id, user_id, user_name, user_role, type, amount,
             previous_balance, new_balance, payment_method, note, admin_id, timestamp, created_at
-          ) VALUES (?, ?, ?, 'PLAYER', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           txId,
           input.userId,
           String(targetRow.name),
+          String(targetRow.role),
           input.type,
           amount,
           previousBalance,
@@ -719,8 +825,10 @@ export class LotteryD1Database {
     if (meta.isDrawing) {
       throw new Error('Draw is currently in progress. Please wait for the next round.');
     }
-    if (Date.now() >= meta.roundEndTime) {
-      throw new Error('Betting is closed for this round. Please wait for the next round.');
+    const nowCheck = Date.now();
+    const remainingSeconds = Math.ceil((meta.roundEndTime - nowCheck) / 1000);
+    if (nowCheck >= meta.roundEndTime || remainingSeconds <= 10) {
+      throw new Error('BETTING_CLOSED: Betting Closed — Wait for Next Round.');
     }
 
     const validChannels: ChannelLetter[] = ['A', 'B', 'C', 'D', 'E'];
@@ -1599,12 +1707,16 @@ export class LotteryD1Database {
   // FINANCIAL REPORTS & AUDIT LOGS
   // =========================================================================
 
-  async computeFinancialReports(): Promise<FinancialReportsSummary> {
-    const [players, ticketsRes, txRes] = await Promise.all([
+  async computeFinancialReports(options?: {
+    allowedPlayerIds?: Set<string>;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<FinancialReportsSummary> {
+    const [allPlayers, ticketsRes, txRes] = await Promise.all([
       this.listPlayers(),
       this.db
         .prepare(
-          `SELECT t.*, a.username, a.name AS account_name
+          `SELECT t.*, a.username, a.name AS account_name, a.nickname AS account_nickname
            FROM bet_tickets t
            LEFT JOIN accounts a ON a.id = t.user_id
            ORDER BY COALESCE(t.settled_at, t.timestamp) DESC, t.timestamp DESC`
@@ -1613,8 +1725,23 @@ export class LotteryD1Database {
       this.db.prepare(`SELECT * FROM transactions ORDER BY timestamp DESC`).all<DbRow>(),
     ]);
 
-    const allTicketRows = ticketsRes.results || [];
-    const allTransactions = (txRes.results || []).map((r) => this.mapTransactionRow(r));
+    const allowedIds = options?.allowedPlayerIds;
+    const dateFrom = options?.dateFrom?.trim() || '';
+    const dateTo = options?.dateTo?.trim() || '';
+    const players = allowedIds ? allPlayers.filter((p) => allowedIds.has(p.id)) : allPlayers;
+
+    const allTicketRows = (ticketsRes.results || []).filter((r) =>
+      allowedIds ? allowedIds.has(String(r.user_id)) : true
+    );
+    const allTransactions = (txRes.results || [])
+      .map((r) => this.mapTransactionRow(r))
+      .filter((tx) => {
+        if (allowedIds && !allowedIds.has(tx.userId)) return false;
+        const txDate = formatCambodiaDateYmd(tx.timestamp || Date.now());
+        if (dateFrom && txDate < dateFrom) return false;
+        if (dateTo && txDate > dateTo) return false;
+        return true;
+      });
 
     let activePlayers = 0;
     let disabledPlayers = 0;
@@ -1677,8 +1804,14 @@ export class LotteryD1Database {
     for (const row of allTicketRows) {
       const t = this.mapTicketRow(row);
       const dateYmd = t.dateYmd || formatCambodiaDateYmd(t.settledAt ?? t.timestamp);
+      if (dateFrom && dateYmd < dateFrom) continue;
+      if (dateTo && dateYmd > dateTo) continue;
       const username = t.username || t.userId;
-      const playerName = row.account_name ? String(row.account_name) : username;
+      const playerName = row.account_nickname
+        ? `${String(row.account_nickname)} (${username})`
+        : row.account_name
+          ? String(row.account_name)
+          : username;
 
       if (t.status === 'VOID') {
         voidBetsCount += 1;
@@ -1815,11 +1948,11 @@ export class LotteryD1Database {
     let totalWithdrawals = 0;
 
     for (const tx of allTransactions) {
-      if (tx.type === 'DEPOSIT') {
+      if (tx.type === 'DEPOSIT' || tx.type === 'TRANSFER_IN') {
         totalDeposits += tx.amount;
         const pr = perPlayerMap.get(tx.userId);
         if (pr) pr.totalDeposited += tx.amount;
-      } else if (tx.type === 'WITHDRAWAL') {
+      } else if (tx.type === 'WITHDRAWAL' || tx.type === 'RECOVER_OUT') {
         totalWithdrawals += tx.amount;
         const pr = perPlayerMap.get(tx.userId);
         if (pr) pr.totalWithdrawn += tx.amount;
@@ -1888,6 +2021,738 @@ export class LotteryD1Database {
       dailyReports,
       roundReports,
       detailedBets,
+    };
+  }
+
+  // =========================================================================
+  // MASTER 1 / MASTER 2 HIERARCHY, WALLET TRANSFERS & SCOPED REPORTING
+  // =========================================================================
+
+  private async isManagedByMaster(master: AppUser, target: DbRow): Promise<boolean> {
+    if (master.role === 'OWNER') return String(target.role) !== 'OWNER';
+    const targetParentId = target.parent_id ? String(target.parent_id) : null;
+    if (targetParentId === master.id) return true;
+    if (master.role === 'MASTER_1' && String(target.role) === 'PLAYER' && targetParentId) {
+      const parentRow = await this.db
+        .prepare(`SELECT id, parent_id, role FROM accounts WHERE id = ? LIMIT 1`)
+        .bind(targetParentId)
+        .first<DbRow>();
+      return Boolean(
+        parentRow &&
+          String(parentRow.role) === 'MASTER_2' &&
+          String(parentRow.parent_id || '') === master.id
+      );
+    }
+    return false;
+  }
+
+  async createHierarchicalAccount(
+    actor: AppUser,
+    input: {
+      role: 'MASTER_1' | 'MASTER_2' | 'PLAYER';
+      username?: string;
+      usernameSuffix?: string;
+      nickname?: string;
+      password: string;
+      status?: 'ACTIVE' | 'SUSPENDED';
+      parentId?: string;
+      canCreateSubMasters?: boolean;
+      initialBalance?: number;
+      phone?: string;
+      notes?: string;
+    }
+  ): Promise<AppUser> {
+    const targetRole = input.role;
+    if (!['MASTER_1', 'MASTER_2', 'PLAYER'].includes(targetRole)) {
+      throw new Error('Invalid target account role.');
+    }
+
+    if (actor.role === 'MASTER_2' && targetRole !== 'PLAYER') {
+      throw new Error('Master 2 can only create Player accounts.');
+    }
+    if (actor.role === 'MASTER_1') {
+      if (targetRole === 'MASTER_1') {
+        throw new Error('Master 1 cannot create another Master 1.');
+      }
+      if (targetRole === 'MASTER_2' && actor.canCreateSubMasters === false) {
+        throw new Error('Permission denied: Admin has disabled Master 2 creation for your account.');
+      }
+    }
+    if (actor.role === 'PLAYER') {
+      throw new Error('Players cannot create accounts.');
+    }
+
+    const cleanPassword = (input.password || '').trim();
+    if (!cleanPassword || cleanPassword.length < 4) {
+      throw new Error('Password must be at least 4 characters.');
+    }
+
+    let resolvedParentId: string | null = actor.id;
+    let prefix: string | null = null;
+    let cleanUsername = '';
+
+    if (actor.role === 'OWNER') {
+      if (input.parentId && input.parentId !== actor.id) {
+        const parent = await this.getAccountById(input.parentId);
+        if (!parent || !['MASTER_1', 'MASTER_2'].includes(parent.role)) {
+          throw new Error('Selected Parent Master not found.');
+        }
+        if (targetRole === 'MASTER_2' && parent.role !== 'MASTER_1') {
+          throw new Error('Master 2 parent must be a Master 1 account.');
+        }
+        resolvedParentId = parent.id;
+        prefix = parent.username.toLowerCase();
+      } else {
+        resolvedParentId = actor.id;
+      }
+    } else {
+      resolvedParentId = actor.id;
+      prefix = actor.username.toLowerCase();
+    }
+
+    if (prefix) {
+      const suffix = (input.usernameSuffix || '').trim();
+      if (!suffix || suffix.length < 2 || !/^[a-zA-Z0-9_]+$/.test(suffix)) {
+        throw new Error('Username suffix must be at least 2 alphanumeric/underscore characters.');
+      }
+      cleanUsername = `${prefix}${suffix}`;
+    } else {
+      cleanUsername = (input.username || input.usernameSuffix || '').trim();
+      if (!cleanUsername || cleanUsername.length < 3 || !/^[a-zA-Z0-9_]+$/.test(cleanUsername)) {
+        throw new Error('Username must be at least 3 alphanumeric/underscore characters.');
+      }
+    }
+
+    const cleanNickname = (input.nickname || '').trim() || null;
+    const displayName = cleanNickname || cleanUsername;
+    const status: 'ACTIVE' | 'SUSPENDED' = input.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+    const canCreateSub =
+      targetRole === 'MASTER_1' ? (input.canCreateSubMasters === false ? 0 : 1) : 1;
+
+    const dup = await this.db
+      .prepare(`SELECT id FROM accounts WHERE username_lower = ? LIMIT 1`)
+      .bind(cleanUsername.toLowerCase())
+      .first<{ id: string }>();
+    if (dup) {
+      throw new Error(`Username "${cleanUsername}" already exists.`);
+    }
+
+    const idPrefix =
+      targetRole === 'MASTER_1' ? 'M1_' : targetRole === 'MASTER_2' ? 'M2_' : 'USR_';
+    const cleanId = generateUniqueCode(idPrefix);
+    const initialBalance =
+      actor.role === 'OWNER' ? Math.max(0, Math.round(Number(input.initialBalance) || 0)) : 0;
+    const now = Date.now();
+    const { dateYmd, dateTimeYmdHm } = formatDateTimeNow(new Date(now));
+    const pwHash = hashPassword(cleanPassword);
+
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `INSERT INTO accounts (
+            id, username, username_lower, name, nickname, role, password_hash, balance, credit_limit,
+            phone, status, commission_rate, notes, parent_id, created_by, can_create_sub_masters,
+            username_prefix, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 2000000, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          cleanId,
+          cleanUsername,
+          cleanUsername.toLowerCase(),
+          displayName,
+          cleanNickname,
+          targetRole,
+          pwHash,
+          initialBalance,
+          input.phone?.trim() || null,
+          status,
+          input.notes?.trim() || null,
+          resolvedParentId,
+          actor.id,
+          canCreateSub,
+          prefix,
+          dateYmd,
+          now
+        ),
+    ];
+
+    if (initialBalance > 0 && actor.role === 'OWNER') {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO transactions (
+              transaction_id, user_id, user_name, user_role, type, amount,
+              previous_balance, new_balance, payment_method, note, admin_id, timestamp, created_at
+            ) VALUES (?, ?, ?, ?, 'DEPOSIT', ?, 0, ?, 'Admin Funding', 'Initial balance on account creation', ?, ?, ?)`
+          )
+          .bind(
+            generateUniqueCode('TX-'),
+            cleanId,
+            displayName,
+            targetRole,
+            initialBalance,
+            initialBalance,
+            actor.username,
+            now,
+            dateTimeYmdHm
+          )
+      );
+    }
+
+    stmts.push(
+      this.auditLogStmt(
+        actor.id,
+        actor.username,
+        `CREATE_${targetRole}`,
+        cleanId,
+        `Created ${targetRole} ${cleanUsername}${cleanNickname ? ` (Nickname: ${cleanNickname})` : ''} under parent ${resolvedParentId}.`,
+        now
+      )
+    );
+
+    await this.db.batch(stmts);
+    const created = await this.getAccountById(cleanId);
+    if (!created) throw new Error('Failed to create account.');
+    return created;
+  }
+
+  async updateAccountNickname(actor: AppUser, targetId: string, nickname: string): Promise<AppUser> {
+    const row = await this.db
+      .prepare(`SELECT * FROM accounts WHERE id = ? LIMIT 1`)
+      .bind(targetId)
+      .first<DbRow>();
+    if (!row) throw new Error('Account not found.');
+    if (!(await this.isManagedByMaster(actor, row))) {
+      throw new Error('Permission denied: account is outside your hierarchy.');
+    }
+
+    const cleanNickname = nickname.trim() || null;
+    const displayName = cleanNickname || String(row.username);
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(`UPDATE accounts SET nickname = ?, name = ?, updated_at = ? WHERE id = ?`)
+        .bind(cleanNickname, displayName, now, targetId),
+      this.auditLogStmt(
+        actor.id,
+        actor.username,
+        'UPDATE_NICKNAME',
+        targetId,
+        `Updated nickname for ${String(row.username)} to "${cleanNickname || '(cleared)'}".`,
+        now
+      ),
+    ]);
+    const updated = await this.getAccountById(targetId);
+    if (!updated) throw new Error('Account not found.');
+    return updated;
+  }
+
+  async updateMasterPermissions(
+    owner: AppUser,
+    targetId: string,
+    canCreateSubMasters: boolean
+  ): Promise<AppUser> {
+    if (owner.role !== 'OWNER') throw new Error('Owner permission required.');
+    const row = await this.db
+      .prepare(`SELECT * FROM accounts WHERE id = ? AND role = 'MASTER_1' LIMIT 1`)
+      .bind(targetId)
+      .first<DbRow>();
+    if (!row) throw new Error('Master 1 account not found.');
+
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(`UPDATE accounts SET can_create_sub_masters = ?, updated_at = ? WHERE id = ?`)
+        .bind(canCreateSubMasters ? 1 : 0, now, targetId),
+      this.auditLogStmt(
+        owner.id,
+        owner.username,
+        'UPDATE_MASTER_PERMISSIONS',
+        targetId,
+        `Set canCreateSubMasters=${canCreateSubMasters} for ${String(row.username)}.`,
+        now
+      ),
+    ]);
+    const updated = await this.getAccountById(targetId);
+    if (!updated) throw new Error('Master 1 account not found.');
+    return updated;
+  }
+
+  async resetManagedPassword(actor: AppUser, targetId: string, newPassword: string): Promise<void> {
+    const clean = newPassword.trim();
+    if (!clean || clean.length < 4) {
+      throw new Error('Password must be at least 4 characters.');
+    }
+    const row = await this.db
+      .prepare(`SELECT * FROM accounts WHERE id = ? LIMIT 1`)
+      .bind(targetId)
+      .first<DbRow>();
+    if (!row) throw new Error('Account not found.');
+    if (!(await this.isManagedByMaster(actor, row))) {
+      throw new Error('Permission denied: cannot reset password outside your hierarchy.');
+    }
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(`UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?`)
+        .bind(hashPassword(clean), now, targetId),
+      this.db.prepare(`UPDATE sessions SET revoked = 1 WHERE account_id = ?`).bind(targetId),
+      this.auditLogStmt(
+        actor.id,
+        actor.username,
+        'RESET_SUBORDINATE_PASSWORD',
+        targetId,
+        `Reset password for ${String(row.username)} (${String(row.role)}).`,
+        now
+      ),
+    ]);
+  }
+
+  async toggleManagedStatus(
+    actor: AppUser,
+    targetId: string,
+    explicitStatus?: 'ACTIVE' | 'SUSPENDED'
+  ): Promise<AppUser> {
+    const row = await this.db
+      .prepare(`SELECT * FROM accounts WHERE id = ? LIMIT 1`)
+      .bind(targetId)
+      .first<DbRow>();
+    if (!row) throw new Error('Account not found.');
+    if (!(await this.isManagedByMaster(actor, row))) {
+      throw new Error('Permission denied: cannot modify status outside your hierarchy.');
+    }
+    const nextStatus: 'ACTIVE' | 'SUSPENDED' =
+      explicitStatus || (String(row.status) === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE');
+    const now = Date.now();
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(`UPDATE accounts SET status = ?, updated_at = ? WHERE id = ?`)
+        .bind(nextStatus, now, targetId),
+    ];
+    if (nextStatus === 'SUSPENDED') {
+      stmts.push(this.db.prepare(`UPDATE sessions SET revoked = 1 WHERE account_id = ?`).bind(targetId));
+    }
+    stmts.push(
+      this.auditLogStmt(
+        actor.id,
+        actor.username,
+        nextStatus === 'SUSPENDED' ? 'DISABLE_ACCOUNT' : 'ACTIVATE_ACCOUNT',
+        targetId,
+        `Changed status of ${String(row.username)} to ${nextStatus}.`,
+        now
+      )
+    );
+    await this.db.batch(stmts);
+    const updated = await this.getAccountById(targetId);
+    if (!updated) throw new Error('Account not found.');
+    return updated;
+  }
+
+  async changeOwnMasterPassword(
+    actor: AppUser,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<void> {
+    const cleanNew = newPassword.trim();
+    if (!cleanNew || cleanNew.length < 4) {
+      throw new Error('New password must be at least 4 characters.');
+    }
+    const row = await this.db
+      .prepare(`SELECT id, username, password_hash FROM accounts WHERE id = ? LIMIT 1`)
+      .bind(actor.id)
+      .first<DbRow>();
+    if (!row || !verifyPassword(currentPassword, String(row.password_hash))) {
+      throw new Error('Current password is incorrect.');
+    }
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(`UPDATE accounts SET password_hash = ?, updated_at = ? WHERE id = ?`)
+        .bind(hashPassword(cleanNew), now, actor.id),
+      this.auditLogStmt(
+        actor.id,
+        actor.username,
+        'CHANGE_OWN_PASSWORD',
+        actor.id,
+        `${actor.role} (${actor.username}) changed own password.`,
+        now
+      ),
+    ]);
+  }
+
+  async processMasterTransfer(
+    actor: AppUser,
+    input: {
+      targetId: string;
+      type: 'DEPOSIT' | 'WITHDRAWAL';
+      amount: number;
+      note?: string;
+      clientRequestId?: string;
+    }
+  ): Promise<{
+    duplicate?: boolean;
+    actorBalance: number;
+    targetAccount: AppUser;
+    transaction: BalanceTransaction;
+  }> {
+    if (!['MASTER_1', 'MASTER_2'].includes(actor.role)) {
+      throw new Error('Only Master 1 or Master 2 can perform hierarchy wallet transfers.');
+    }
+    const amount = Math.round(Number(input.amount));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Transfer amount must be greater than 0.');
+    }
+    if (!['DEPOSIT', 'WITHDRAWAL'].includes(input.type)) {
+      throw new Error('Invalid transfer type.');
+    }
+
+    const cleanReqId = input.clientRequestId?.trim() || undefined;
+    if (cleanReqId) {
+      const existingTx = await this.db
+        .prepare(`SELECT * FROM transactions WHERE client_request_id = ? LIMIT 1`)
+        .bind(`${cleanReqId}:ACTOR`)
+        .first<DbRow>();
+      if (existingTx) {
+        const freshActor = (await this.getAccountById(actor.id)) || actor;
+        const freshTarget = await this.getAccountById(input.targetId);
+        if (!freshTarget) throw new Error('Target account not found.');
+        return {
+          duplicate: true,
+          actorBalance: freshActor.balance,
+          targetAccount: freshTarget,
+          transaction: this.mapTransactionRow(existingTx),
+        };
+      }
+    }
+
+    const [freshActorRow, targetRow] = await Promise.all([
+      this.db.prepare(`SELECT * FROM accounts WHERE id = ? LIMIT 1`).bind(actor.id).first<DbRow>(),
+      this.db.prepare(`SELECT * FROM accounts WHERE id = ? LIMIT 1`).bind(input.targetId).first<DbRow>(),
+    ]);
+
+    if (!freshActorRow || String(freshActorRow.status) !== 'ACTIVE') {
+      throw new Error('Master account is unavailable.');
+    }
+    if (!targetRow) {
+      throw new Error('Target subordinate account not found.');
+    }
+    if (String(targetRow.parent_id || '') !== actor.id) {
+      throw new Error('Permission denied: you can only transfer funds with your direct subordinates.');
+    }
+    const targetRole = this.parseRole(targetRow.role);
+    if (actor.role === 'MASTER_2' && targetRole !== 'PLAYER') {
+      throw new Error('Master 2 can only transfer funds with assigned Players.');
+    }
+    if (actor.role === 'MASTER_1' && !['MASTER_2', 'PLAYER'].includes(targetRole)) {
+      throw new Error('Invalid target role for Master 1 transfer.');
+    }
+
+    const actorPrev = Number(freshActorRow.balance) || 0;
+    const targetPrev = Number(targetRow.balance) || 0;
+    const isFund = input.type === 'DEPOSIT';
+
+    if (isFund && actorPrev < amount) {
+      throw new Error(`Insufficient Master wallet balance (available: ${actorPrev} KHR).`);
+    }
+    if (!isFund && targetPrev < amount) {
+      throw new Error(`Insufficient subordinate balance to recover (available: ${targetPrev} KHR).`);
+    }
+
+    const actorNew = isFund ? actorPrev - amount : actorPrev + amount;
+    const targetNew = isFund ? targetPrev + amount : targetPrev - amount;
+    const now = Date.now();
+    const { dateTimeYmdHm } = formatDateTimeNow(new Date(now));
+    const actorTxId = generateUniqueCode('TX-');
+    const targetTxId = generateUniqueCode('TX-');
+    const note = input.note?.trim() || null;
+
+    const debitStmt = isFund
+      ? this.db
+          .prepare(`UPDATE accounts SET balance = balance - ?, updated_at = ? WHERE id = ? AND balance >= ?`)
+          .bind(amount, now, actor.id, amount)
+      : this.db
+          .prepare(`UPDATE accounts SET balance = balance - ?, updated_at = ? WHERE id = ? AND balance >= ?`)
+          .bind(amount, now, input.targetId, amount);
+
+    const creditStmt = isFund
+      ? this.db
+          .prepare(`UPDATE accounts SET balance = balance + ?, updated_at = ? WHERE id = ?`)
+          .bind(amount, now, input.targetId)
+      : this.db
+          .prepare(`UPDATE accounts SET balance = balance + ?, updated_at = ? WHERE id = ?`)
+          .bind(amount, now, actor.id);
+
+    const batchResults = await this.db.batch([
+      debitStmt,
+      creditStmt,
+      this.db
+        .prepare(
+          `INSERT INTO transactions (
+            transaction_id, user_id, user_name, user_role, type, amount,
+            previous_balance, new_balance, payment_method, note, admin_id,
+            related_user_id, related_username, client_request_id, timestamp, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Master Wallet', ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          actorTxId,
+          actor.id,
+          String(freshActorRow.name),
+          actor.role,
+          isFund ? 'TRANSFER_OUT' : 'RECOVER_IN',
+          amount,
+          actorPrev,
+          actorNew,
+          note,
+          actor.username,
+          String(targetRow.id),
+          String(targetRow.username),
+          cleanReqId ? `${cleanReqId}:ACTOR` : null,
+          now,
+          dateTimeYmdHm
+        ),
+      this.db
+        .prepare(
+          `INSERT INTO transactions (
+            transaction_id, user_id, user_name, user_role, type, amount,
+            previous_balance, new_balance, payment_method, note, admin_id,
+            related_user_id, related_username, client_request_id, timestamp, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Master Wallet', ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          targetTxId,
+          String(targetRow.id),
+          String(targetRow.name),
+          targetRole,
+          isFund ? 'TRANSFER_IN' : 'RECOVER_OUT',
+          amount,
+          targetPrev,
+          targetNew,
+          note,
+          actor.username,
+          actor.id,
+          actor.username,
+          cleanReqId ? `${cleanReqId}:TARGET` : null,
+          now,
+          dateTimeYmdHm
+        ),
+      this.auditLogStmt(
+        actor.id,
+        actor.username,
+        isFund ? 'MASTER_FUND_TRANSFER' : 'MASTER_RECOVER_FUNDS',
+        String(targetRow.id),
+        `${isFund ? 'Transferred' : 'Recovered'} ${amount} KHR ${isFund ? 'to' : 'from'} ${String(targetRow.username)} (${targetRole}).`,
+        now
+      ),
+    ]);
+
+    if ((batchResults[0]?.meta?.changes || 0) === 0) {
+      throw new Error('Transfer aborted: insufficient balance.');
+    }
+
+    const updatedTarget = await this.getAccountById(input.targetId);
+    const createdTx = await this.db
+      .prepare(`SELECT * FROM transactions WHERE transaction_id = ? LIMIT 1`)
+      .bind(actorTxId)
+      .first<DbRow>();
+    if (!updatedTarget || !createdTx) {
+      throw new Error('Transfer verification failed.');
+    }
+
+    return {
+      actorBalance: actorNew,
+      targetAccount: updatedTarget,
+      transaction: this.mapTransactionRow(createdTx),
+    };
+  }
+
+  async getMasterStateData(
+    actor: AppUser,
+    options?: {
+      scope?: 'DIRECT' | 'SUB_MASTER' | 'ALL';
+      dateFrom?: string;
+      dateTo?: string;
+    }
+  ): Promise<{
+    account: AppUser;
+    subMasters: AppUser[];
+    directPlayers: AppUser[];
+    subMasterPlayers: AppUser[];
+    walletSummary: {
+      availableFunds: number;
+      fundsReceived: number;
+      fundsTransferredOut: number;
+      fundsRecovered: number;
+      authorizedDeposits: number;
+      authorizedWithdrawals: number;
+    };
+    transactions: BalanceTransaction[];
+    reports: FinancialReportsSummary;
+    auditLogs: AuditLogEntry[];
+  }> {
+    const freshAccount = (await this.getAccountById(actor.id)) || actor;
+    const allMasters = await this.listMasters();
+    const allPlayers = await this.listPlayers();
+
+    const subMasters =
+      freshAccount.role === 'MASTER_1'
+        ? allMasters.filter((m) => m.role === 'MASTER_2' && m.parentId === freshAccount.id)
+        : [];
+    const subMasterIds = new Set(subMasters.map((m) => m.id));
+
+    const directPlayers = allPlayers.filter((p) => p.parentId === freshAccount.id);
+    const subMasterPlayers =
+      freshAccount.role === 'MASTER_1'
+        ? allPlayers.filter((p) => p.parentId && subMasterIds.has(p.parentId))
+        : [];
+
+    const scope = freshAccount.role === 'MASTER_2' ? 'DIRECT' : options?.scope || 'ALL';
+    const scopedPlayers =
+      scope === 'DIRECT'
+        ? directPlayers
+        : scope === 'SUB_MASTER'
+          ? subMasterPlayers
+          : [...directPlayers, ...subMasterPlayers];
+
+    const scopedPlayerIds = new Set(scopedPlayers.map((p) => p.id));
+    const visibleAccountIds = new Set<string>([
+      freshAccount.id,
+      ...subMasters.map((m) => m.id),
+      ...directPlayers.map((p) => p.id),
+      ...subMasterPlayers.map((p) => p.id),
+    ]);
+
+    const dateFrom = options?.dateFrom?.trim() || '';
+    const dateTo = options?.dateTo?.trim() || '';
+
+    const [reports, txRes, auditRes] = await Promise.all([
+      this.computeFinancialReports({
+        allowedPlayerIds: scopedPlayerIds,
+        dateFrom,
+        dateTo,
+      }),
+      this.db.prepare(`SELECT * FROM transactions ORDER BY timestamp DESC`).all<DbRow>(),
+      this.db.prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT 300`).all<DbRow>(),
+    ]);
+
+    const allTx = (txRes.results || [])
+      .map((r) => this.mapTransactionRow(r))
+      .filter((tx) => visibleAccountIds.has(tx.userId) || (tx.relatedUserId && visibleAccountIds.has(tx.relatedUserId)));
+
+    const filteredTx = allTx.filter((tx) => {
+      const txDate = formatCambodiaDateYmd(tx.timestamp || Date.now());
+      if (dateFrom && txDate < dateFrom) return false;
+      if (dateTo && txDate > dateTo) return false;
+      return true;
+    });
+
+    let fundsReceived = 0;
+    let fundsTransferredOut = 0;
+    let fundsRecovered = 0;
+    let authorizedDeposits = 0;
+    let authorizedWithdrawals = 0;
+
+    for (const tx of filteredTx) {
+      if (tx.userId === freshAccount.id) {
+        if (tx.type === 'DEPOSIT' || tx.type === 'TRANSFER_IN') fundsReceived += tx.amount;
+        if (tx.type === 'TRANSFER_OUT') fundsTransferredOut += tx.amount;
+        if (tx.type === 'RECOVER_IN') fundsRecovered += tx.amount;
+      }
+      if (scopedPlayerIds.has(tx.userId)) {
+        if (tx.type === 'DEPOSIT' || tx.type === 'TRANSFER_IN') authorizedDeposits += tx.amount;
+        if (tx.type === 'WITHDRAWAL' || tx.type === 'RECOVER_OUT') authorizedWithdrawals += tx.amount;
+      }
+    }
+
+    const auditLogs: AuditLogEntry[] = (auditRes.results || [])
+      .map((r) => ({
+        id: Number(r.id),
+        actorId: String(r.actor_id),
+        actorUsername: String(r.actor_username),
+        action: String(r.action),
+        targetId: r.target_id ? String(r.target_id) : undefined,
+        details: String(r.details),
+        timestamp: Number(r.timestamp) || 0,
+        createdAt: String(r.created_at),
+      }))
+      .filter(
+        (log) =>
+          visibleAccountIds.has(log.actorId) || (log.targetId ? visibleAccountIds.has(log.targetId) : false)
+      )
+      .slice(0, 120);
+
+    return {
+      account: freshAccount,
+      subMasters,
+      directPlayers,
+      subMasterPlayers,
+      walletSummary: {
+        availableFunds: freshAccount.balance,
+        fundsReceived,
+        fundsTransferredOut,
+        fundsRecovered,
+        authorizedDeposits,
+        authorizedWithdrawals,
+      },
+      transactions: filteredTx,
+      reports,
+      auditLogs,
+    };
+  }
+
+  async getOfficialResultsFiltered(options?: {
+    dateFrom?: string;
+    dateTo?: string;
+    roundQuery?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<{
+    results: Array<RoundResult & { dateYmd: string; settled: boolean }>;
+    total: number;
+    page: number;
+    pageSize: number;
+  }> {
+    const res = await this.db
+      .prepare(`SELECT * FROM rounds ORDER BY timestamp DESC`)
+      .all<DbRow>();
+    const dateFrom = options?.dateFrom?.trim() || '';
+    const dateTo = options?.dateTo?.trim() || '';
+    const roundQuery = (options?.roundQuery || '').trim().toLowerCase();
+    const page = Math.max(1, Number(options?.page) || 1);
+    const pageSize = Math.min(100, Math.max(5, Number(options?.pageSize) || 20));
+
+    const all = (res.results || [])
+      .map((r) => {
+        const ts = Number(r.timestamp) || 0;
+        const dateYmd = formatCambodiaDateYmd(ts || Date.now());
+        return {
+          roundId: String(r.round_id),
+          drawTime: String(r.draw_time),
+          date: String(r.date),
+          dateYmd,
+          settled: Number(r.settled) !== 0,
+          numbers: {
+            A: String(r.num_a),
+            B: String(r.num_b),
+            C: String(r.num_c),
+            D: String(r.num_d),
+            E: String(r.num_e),
+          } as Record<ChannelLetter, string>,
+          timestamp: ts,
+        };
+      })
+      .filter((item) => {
+        if (dateFrom && item.dateYmd < dateFrom) return false;
+        if (dateTo && item.dateYmd > dateTo) return false;
+        if (roundQuery && !item.roundId.toLowerCase().includes(roundQuery)) return false;
+        return true;
+      });
+
+    const start = (page - 1) * pageSize;
+    return {
+      results: all.slice(start, start + pageSize),
+      total: all.length,
+      page,
+      pageSize,
     };
   }
 
