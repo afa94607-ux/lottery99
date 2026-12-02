@@ -702,12 +702,32 @@ export class LotteryD1Database {
       type: 'DEPOSIT' | 'WITHDRAWAL' | 'SET';
       amount: number;
       paymentMethod: string;
+      paymentReference?: string;
       note?: string;
+      clientRequestId?: string;
     }
-  ): Promise<{ transaction: BalanceTransaction; account: AppUser }> {
+  ): Promise<{ transaction: BalanceTransaction; account: AppUser; deduplicated?: boolean }> {
     const amount = Math.round(Number(input.amount));
     if (!Number.isFinite(amount) || (input.type === 'SET' ? amount < 0 : amount <= 0)) {
-      throw new Error('Invalid transaction amount.');
+      throw new Error('ចំនួនទឹកប្រាក់មិនត្រឹមត្រូវ / Invalid transaction amount.');
+    }
+
+    const reqId = input.clientRequestId?.trim() || null;
+    if (reqId) {
+      const existingTx = await this.db
+        .prepare(`SELECT * FROM transactions WHERE client_request_id = ? LIMIT 1`)
+        .bind(reqId)
+        .first<DbRow>();
+      if (existingTx) {
+        const existingAccount = await this.getAccountById(String(existingTx.user_id));
+        if (existingAccount) {
+          return {
+            transaction: this.mapTransactionRow(existingTx),
+            account: existingAccount,
+            deduplicated: true,
+          };
+        }
+      }
     }
 
     const targetRow = await this.db
@@ -715,7 +735,12 @@ export class LotteryD1Database {
       .bind(input.userId)
       .first<DbRow>();
     if (!targetRow) {
-      throw new Error('Selected account not found.');
+      throw new Error('គណនីគោលដៅមិនត្រូវបានរកឃើញទេ / Selected account not found.');
+    }
+    if (String(targetRow.status) !== 'ACTIVE') {
+      throw new Error(
+        'គណនីត្រូវបានផ្អាក មិនអាចដាក់ឬដកប្រាក់បានទេ / Account is suspended; financial transactions are blocked.'
+      );
     }
 
     const previousBalance = Number(targetRow.balance) || 0;
@@ -726,7 +751,7 @@ export class LotteryD1Database {
     } else if (input.type === 'WITHDRAWAL') {
       if (amount > previousBalance) {
         throw new Error(
-          `Insufficient balance for withdrawal (available: ${previousBalance} KHR, requested: ${amount} KHR).`
+          `សមតុល្យមិនគ្រប់គ្រាន់សម្រាប់ការដកប្រាក់ (មាន: ${previousBalance} KHR, ស្នើសុំ: ${amount} KHR) / Insufficient balance for withdrawal (available: ${previousBalance} KHR, requested: ${amount} KHR).`
         );
       }
       newBalance = previousBalance - amount;
@@ -737,55 +762,129 @@ export class LotteryD1Database {
     const now = Date.now();
     const { dateTimeYmdHm } = formatDateTimeNow(new Date(now));
     const txId = generateUniqueCode('TX-');
-    const paymentMethod = (input.paymentMethod || 'ABA Bank').trim();
-    const note = input.note?.trim() || null;
+    const paymentMethod = (input.paymentMethod || 'Owner Treasury / Cash').trim();
+    const refText = input.paymentReference?.trim() || '';
+    const isExternalBankDeposit =
+      input.type === 'DEPOSIT' && /aba|wing|acleda|truemoney/i.test(paymentMethod);
+    if (isExternalBankDeposit && !refText) {
+      throw new Error(
+        'សូមបញ្ចូលលេខយោងធនាគារដែលបានផ្ទៀងផ្ទាត់ / Payment verification required: please provide a valid payment reference.'
+      );
+    }
+    if (isExternalBankDeposit && refText) {
+      const dupRef = await this.db
+        .prepare(
+          `SELECT transaction_id FROM transactions WHERE type = 'DEPOSIT' AND note LIKE ? LIMIT 1`
+        )
+        .bind(`[Ref: ${refText}]%`)
+        .first<DbRow>();
+      if (dupRef) {
+        throw new Error(
+          `លេខយោងទូទាត់នេះត្រូវបានប្រើរួចហើយ (${refText}) / Invalid or duplicate payment reference: ${refText} was already used.`
+        );
+      }
+    }
+    const noteText = input.note?.trim() || '';
+    const combinedNote = refText
+      ? noteText
+        ? `[Ref: ${refText}] ${noteText}`
+        : `[Ref: ${refText}]`
+      : noteText || null;
 
-    const updateStmt =
-      input.type === 'WITHDRAWAL'
-        ? this.db
-            .prepare(`UPDATE accounts SET balance = balance - ?, updated_at = ? WHERE id = ?`)
-            .bind(amount, now, input.userId)
-        : input.type === 'DEPOSIT'
+    if (input.type === 'WITHDRAWAL') {
+      const debited = await this.db
+        .prepare(`UPDATE accounts SET balance = balance - ?, updated_at = ? WHERE id = ? AND balance >= ? AND status = 'ACTIVE'`)
+        .bind(amount, now, input.userId, amount)
+        .run();
+      if ((debited.meta?.changes || 0) !== 1) {
+        throw new Error(
+          'ប្រតិបត្តិការដកប្រាក់ត្រូវបានបដិសេធដោយសារសមតុល្យផ្លាស់ប្តូរ / Withdrawal aborted: insufficient balance or inactive account.'
+        );
+      }
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO transactions (
+              transaction_id, user_id, user_name, user_role, type, amount,
+              previous_balance, new_balance, payment_method, note, admin_id,
+              related_user_id, related_username, client_request_id, timestamp, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            txId,
+            input.userId,
+            String(targetRow.name),
+            String(targetRow.role),
+            input.type,
+            amount,
+            previousBalance,
+            newBalance,
+            paymentMethod,
+            combinedNote,
+            owner.username,
+            owner.id,
+            owner.username,
+            reqId,
+            now,
+            dateTimeYmdHm
+          ),
+        this.auditLogStmt(
+          owner.id,
+          owner.username,
+          `CASHIER_${input.type}`,
+          input.userId,
+          `${input.type} ${amount} KHR via ${paymentMethod} for ${String(targetRow.username)} (${previousBalance} -> ${newBalance})${refText ? ` [Ref: ${refText}]` : ''}.`,
+          now
+        ),
+      ]);
+    } else {
+      const updateStmt =
+        input.type === 'DEPOSIT'
           ? this.db
-              .prepare(`UPDATE accounts SET balance = balance + ?, updated_at = ? WHERE id = ?`)
+              .prepare(`UPDATE accounts SET balance = balance + ?, updated_at = ? WHERE id = ? AND status = 'ACTIVE'`)
               .bind(amount, now, input.userId)
           : this.db
-              .prepare(`UPDATE accounts SET balance = ?, updated_at = ? WHERE id = ?`)
+              .prepare(`UPDATE accounts SET balance = ?, updated_at = ? WHERE id = ? AND status = 'ACTIVE'`)
               .bind(newBalance, now, input.userId);
 
-    await this.db.batch([
-      updateStmt,
-      this.db
-        .prepare(
-          `INSERT INTO transactions (
-            transaction_id, user_id, user_name, user_role, type, amount,
-            previous_balance, new_balance, payment_method, note, admin_id, timestamp, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          txId,
-          input.userId,
-          String(targetRow.name),
-          String(targetRow.role),
-          input.type,
-          amount,
-          previousBalance,
-          newBalance,
-          paymentMethod,
-          note,
+      await this.db.batch([
+        updateStmt,
+        this.db
+          .prepare(
+            `INSERT INTO transactions (
+              transaction_id, user_id, user_name, user_role, type, amount,
+              previous_balance, new_balance, payment_method, note, admin_id,
+              related_user_id, related_username, client_request_id, timestamp, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            txId,
+            input.userId,
+            String(targetRow.name),
+            String(targetRow.role),
+            input.type,
+            amount,
+            previousBalance,
+            newBalance,
+            paymentMethod,
+            combinedNote,
+            owner.username,
+            owner.id,
+            owner.username,
+            reqId,
+            now,
+            dateTimeYmdHm
+          ),
+        this.auditLogStmt(
+          owner.id,
           owner.username,
-          now,
-          dateTimeYmdHm
+          `CASHIER_${input.type}`,
+          input.userId,
+          `${input.type} ${amount} KHR via ${paymentMethod} for ${String(targetRow.username)} (${previousBalance} -> ${newBalance})${refText ? ` [Ref: ${refText}]` : ''}.`,
+          now
         ),
-      this.auditLogStmt(
-        owner.id,
-        owner.username,
-        `CASHIER_${input.type}`,
-        input.userId,
-        `${input.type} ${amount} KHR via ${paymentMethod} for ${String(targetRow.username)} (${previousBalance} -> ${newBalance}).`,
-        now
-      ),
-    ]);
+      ]);
+    }
 
     const updatedAccount = await this.getAccountById(input.userId);
     const txRow = await this.db

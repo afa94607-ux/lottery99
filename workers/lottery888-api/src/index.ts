@@ -706,7 +706,9 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
             type: type as 'DEPOSIT' | 'WITHDRAWAL' | 'SET',
             amount: Number(body.amount),
             paymentMethod: String(body.paymentMethod || 'ABA Bank'),
+            paymentReference: body.paymentReference ? String(body.paymentReference) : undefined,
             note: body.note ? String(body.note) : undefined,
+            clientRequestId: body.clientRequestId ? String(body.clientRequestId) : undefined,
           });
           return jsonResponse({ success: true, ...result });
         } catch (err) {
